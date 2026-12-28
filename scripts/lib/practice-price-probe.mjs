@@ -439,18 +439,19 @@ export function evaluate({ plan, entries, broken = 0 }) {
     // Question (e), always in percent of Finnhub's price
     const cheap = cheapHolders(plan, memory);
     const isRecent = ({ received, reading }) => reading.tradedAt >= plan.open && received - reading.tradedAt <= 5 * MINUTE;
+    const isHalted = (stock, at) => haltsAsked.some(({ symbol, haltedAt, resumesAt }) => symbol === stock && at >= haltedAt && at < (resumesAt ?? Infinity));
     const pairs = stocks.flatMap((stock) => {
         const priced = answers('yahoo', stock).filter(({ reading }) => reading.price !== null);
         return answers('finnhub', stock).flatMap((finnhub) => {
             const yahoo = priced.find(({ slot }) => slot === finnhub.slot);
             if (!yahoo) return [];
             const [price, base] = [yahoo.reading.price, finnhub.reading.price];
-            return [{ stock, at: finnhub.asked, finnhub, yahoo, recent: isRecent(finnhub) && isRecent(yahoo), apart: percentApart(price, base), cents: centsApart(price, base), above: isBeyond(price, base, 1) }];
+            return [{ stock, at: finnhub.asked, finnhub, yahoo, halted: isHalted(stock, finnhub.asked), recent: isRecent(finnhub) && isRecent(yahoo), apart: percentApart(price, base), cents: centsApart(price, base), above: isBeyond(price, base, 1) }];
         });
     });
     const settledFrom = plan.open + 5 * MINUTE;
     const figuresOf = (own) => {
-        const counted = own.filter(({ recent }) => recent).sort((one, other) => one.apart - other.apart);
+        const counted = own.filter(({ recent, halted }) => recent && !halted).sort((one, other) => one.apart - other.apart);
         const above = counted.filter((pair) => pair.above).length;
         const limit = atRank(counted, 995);
         return {
@@ -472,11 +473,10 @@ export function evaluate({ plan, entries, broken = 0 }) {
         const traded = days.length < 5 ? null : sum(days.map(({ close, volume }) => close * volume)) / days.length;
         const own = pairs.filter((pair) => pair.stock === stock && pair.at >= settledFrom);
         const priced = own.filter(({ finnhub }) => finnhub.reading.price >= 1);
-        const free = priced.filter(({ at }) => !haltsAsked.some(({ symbol, haltedAt, resumesAt }) => symbol === stock && at >= haltedAt && at < (resumesAt ?? Infinity)));
         const split = splits.some(({ symbol, ratio }) => symbol === stock && ratio) || answers('yahoo', stock).some(({ reading }) => splitOf(reading, plan.day));
         const why = split ? 'split that day' : traded === null ? 'daily trade not known' : traded < 1e6 ? 'trades less than $1 million a day'
-            : !own.length ? 'no pair' : !priced.length ? 'below $1' : !free.length ? 'halted' : null;
-        return { stock, daily, traded, why, ...figuresOf(free) };
+            : !own.length ? 'no pair' : !priced.length ? 'below $1' : priced.every(({ halted }) => halted) ? 'halted' : null;
+        return { stock, daily, traded, why, ...figuresOf(priced) };
     });
     const openingPairs = [...OFTEN, ...cheap].flatMap((stock) => {
         const own = pairs.filter((pair) => pair.stock === stock && pair.at >= plan.open);
@@ -611,7 +611,7 @@ export function report(result) {
     const both = (pair) => (pair ? `Yahoo ${pair.yahoo.reading.price}, Finnhub ${pair.finnhub.reading.price} ${cite(pair.finnhub, pair.yahoo)}` : '–');
     const figures = ({ count, old, above, largest, cents, limit }) =>
         [count, old, above, largest ? percent(largest.apart) : '–', cents === undefined ? '–' : cents.toFixed(2), limit ? percent(limit.apart) : '–', both(largest)];
-    const headOf = (first) => [first, 'Pairs', 'Left out: a trade time too old or from before the opening', 'Above 1%', 'Largest, percent', 'Largest, cents', 'Smallest limit that lets 99.5% pass', 'The two prices furthest apart'];
+    const headOf = (first) => [first, 'Pairs', 'Left out: a trade time too old or from before the opening, or a halt', 'Above 1%', 'Largest, percent', 'Largest, cents', 'Smallest limit that lets 99.5% pass', 'The two prices furthest apart'];
     const groupTable = (groups) => table(headOf('Stock'), groups.flatMap(({ name, rows, ...all }) => [[`**${name}**`, ...figures(all)], ...rows.map(({ stock, ...own }) => [stock, ...figures(own)])]));
     out.push('## (e) Finnhub and Yahoo at the same moment', '', 'All differences are in percent of Finnhub’s price.', '', `### Live prices from ${clockTime(plan.open + 5 * MINUTE)}`, '', ...groupTable(e.groups));
     for (const { name, count, above, limit, verdict, within3 } of e.groups) {
@@ -643,7 +643,7 @@ export function reportClosing({ plan, broken, rows, answer, from }) {
     const seen = (one) => (one ? `${clockTime(one.entry.slot)} ${cite(one.entry)}` : 'never');
     const out = [
         `# Closing prices of ${plan.day}, ${clockTime(plan.start)} to ${clockTime(plan.last)} UTC`, '',
-        `**(f) The closing price is final from ${clockTime(plan.due)} UTC: ${answer}.** ${from === null ? 'Not every price has a last value.' : `All prices are final from the round of ${clockTime(from)} on.`}`, '',
+        `**(f) The closing price is final from ${clockTime(plan.due)} UTC: ${answer}.** ${from === null ? 'Not every price has a last value.' : `All prices are final from ${clockTime(from)} on.`}`, '',
         `Final means equal to the source’s own price at ${clockTime(plan.last)}. Numbers in brackets are lines of the raw file. Lines cut off: ${broken}.`, '',
         ...table(['Stock', 'Source', 'Complete / asked', `At ${clockTime(plan.last)}`, 'First seen', 'Later changes', 'Final from', `At ${clockTime(plan.due)}`, `Final from ${clockTime(plan.due)}`], rows.flatMap(({ stock, sides }) =>
             sides.map(({ source, asked, read, final, first, changes, settled, due, verdict }) => [stock, source, `${read.length} / ${asked}`, price(final), seen(first),

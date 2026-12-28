@@ -357,15 +357,17 @@ describe('AC-1 evaluation', () => {
             const days = (stock: string, volume: number, price = 13, count = 25) => line('days', stock, '16:05:10', chart(price, at('16:00:00'),
                 [...Array.from({ length: count }, (_, i) => ({ at: at('14:30:00') - (count - i) * 24 * 60 * MINUTE, volume: i < count - 20 ? 1e9 : volume })), { at: at('14:30:00'), volume: 1e9 }]));
             const list = line('nasdaq', undefined, '14:41:00', feed([{ symbol: 'HALA', from: at('14:40:00'), to: at('14:45:00') }]));
-            const { others, answer } = judge([
+            const { others, groups, answer } = judge([
                 list, ...pair('KOOL', '14:40:00', 13, 13.5), days('KOOL', 100_000), ...pair('KMAR', '14:40:00', 30, 30), days('KMAR', 100),
                 ...pair('BOXL', '14:40:00', 3, 3), days('BOXL', 1e6), ...pair('HALA', '14:42:00', 5, 6), ...pair('HALA', '14:46:00', 5, 5), days('HALA', 1e6, 5),
+                ...pair('TMQ', '14:42:00', 1.5, 2), line('nasdaq', undefined, '14:51:00', feed([{ symbol: 'TMQ', from: at('14:41:00'), to: at('14:46:00') }])),
                 ...pair('PENY', '14:40:00', 0.9, 0.9), days('PENY', 1e9, 0.9), ...pair('NEWL', '14:40:00', 9, 9), days('NEWL', 1e6, 9, 4),
             ]).e;
             expect(Object.fromEntries(others.map(({ stock, why, count }) => [stock, why ?? count]))).toEqual({
                 KOOL: 1, KMAR: 'trades less than $1 million a day', BOXL: 'split that day', HALA: 1, PENY: 'below $1', NEWL: 'daily trade not known',
             });
             expect(others[0]).toMatchObject({ stock: 'KOOL', traded: 1_300_000, above: 1 });
+            expect(groups[1]).toMatchObject({ count: 0, old: 1, above: 0 }); // the cheap stock was halted at that moment
             expect(answer).toBe('not seen');
         });
     });
@@ -395,7 +397,7 @@ describe('AC-1 closing prices', () => {
     it('holds when both sources give their last price from 21:20 on', () => {
         const result = judge({ '20:58': 100, '21:05': 102, '21:20': 102, '21:45': 102, '23:00': 102 });
         expect(result).toMatchObject({ answer: 'yes', from: at('21:05:00') });
-        expect(reportClosing(result).text).toContain('**(f) The closing price is final from 21:20:00 UTC: yes.** All prices are final from the round of 21:05:00 on.');
+        expect(reportClosing(result).text).toContain('**(f) The closing price is final from 21:20:00 UTC: yes.** All prices are final from 21:05:00 on.');
     });
 
     it('names the minute from which a later change is over, and every change after the first match', () => {
