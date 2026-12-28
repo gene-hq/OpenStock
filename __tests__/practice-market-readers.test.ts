@@ -30,6 +30,7 @@ describe('AC-1 Finnhub quote', () => {
 
     it('leaves out what is zero, and refuses anything that is not a quote', () => {
         expect(readQuote('{"c":5,"o":0,"pc":0,"t":0}')).toEqual({ ok: true, price: 5, open: null, previousClose: null, tradedAt: null });
+        expect(readQuote('{"c":5,"o":5,"pc":5,"t":1e15}')).toMatchObject({ ok: true, tradedAt: null }); // later than any Date
         for (const text of ['<html></html>', 'null', '[]', '{"error":"no"}', '{"c":"5","t":1}']) expect(readQuote(text), text).toEqual({ ok: false, why: 'wrong shape' });
     });
 });
@@ -82,7 +83,7 @@ describe('AC-1 Yahoo chart', () => {
     });
 
     it('never throws for an answer of another shape', () => {
-        for (const text of ['<html>', 'null', '7', '{}', '{"chart":{"result":[null]}}', '{"chart":{"result":[{"meta":{},"timestamp":"now"}]}}', '{"chart":{"result":[{"meta":{},"timestamp":["now"]}]}}']) {
+        for (const text of ['<html>', 'null', '7', '{}', '{"chart":{"result":[null]}}', '{"chart":{"result":[{"meta":{},"timestamp":"now"}]}}', '{"chart":{"result":[{"meta":{},"timestamp":["now"]}]}}', '{"chart":{"result":[{"meta":{},"timestamp":[1e15]}]}}']) {
             expect(readChart(text), text).toEqual({ ok: false, why: 'wrong shape' });
         }
         const odd = '{"chart":{"result":[{"meta":{},"timestamp":[1798468200],"events":{"splits":{"a":null,"b":{"date":1,"numerator":0,"denominator":2}}},"indicators":{"quote":[null]}}]}}';

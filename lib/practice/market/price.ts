@@ -26,6 +26,7 @@ export function readQuote(text: string): Quote | UnreadQuote {
     // An unknown symbol answers 200 with every number 0
     const price = positive(json.c);
     if (price === null) return { ok: false, why: 'no price' };
-    const seconds = positive(json.t);
+    // Unix seconds, unless they lie beyond the last moment a Date can hold
+    const seconds = json.t <= 8.64e12 ? positive(json.t) : null;
     return { ok: true, price, open: positive(json.o), previousClose: positive(json.pc), tradedAt: seconds && seconds * 1000 };
 }

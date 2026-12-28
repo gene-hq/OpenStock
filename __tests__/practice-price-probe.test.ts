@@ -34,7 +34,7 @@ const PRICES: Record<string, number> = { AAPL: 343.76, SPY: 738.58, 'BRK.A': 884
 type Sent = { host: string; stock: string; at: number; key: string | null; address: string };
 type Answer = Response | Error;
 /** A market in which every stock trades all day, BOXL and DUO split with every sign, and three stocks are halted. */
-function market({ halts = [], change = () => null }: { halts?: Array<{ symbol: string; from: number; to: number }>; change?: (sent: Sent) => Answer | null } = {}) {
+function market({ halts = [], change = () => null, delay = 120 }: { halts?: Array<{ symbol: string; from: number; to: number }>; change?: (sent: Sent) => Answer | null; delay?: number } = {}) {
     const sent: Sent[] = [];
     const fetch = vi.fn(async (input: unknown, init?: RequestInit) => {
         const address = String(input);
@@ -44,7 +44,7 @@ function market({ halts = [], change = () => null }: { halts?: Array<{ symbol: s
         sent.push(request);
         const other = change(request);
         if (other instanceof Error && other.name === 'TimeoutError') await new Promise((resolve) => setTimeout(resolve, 5 * SECOND));
-        else await new Promise((resolve) => setTimeout(resolve, 120));
+        else await new Promise((resolve) => setTimeout(resolve, delay));
         if (other instanceof Error) throw other;
         if (other) return other;
         if (host === 'www.nasdaqtrader.com') {
@@ -116,6 +116,9 @@ describe('AC-2 schedule', () => {
         expect(Math.max(...coverage.filter(({ stock }) => held.includes(stock)).map(({ finnhub }) => finnhub.longest))).toBeLessThan(31 * SECOND);
         expect(a.halts.map(({ symbol }) => symbol)).toEqual(['HALA', 'HALB', 'HALC']);
         expect([a.halted, b.halted]).toEqual(['no', 'no']); // this market trades on during a halt
+        // The independent record: 1-minute bars and 3 months of daily bars of every stock that was asked
+        const stocks = [...new Set(world.sent.filter(({ host }) => host === 'finnhub.io').map(({ stock }) => stock))];
+        for (const query of ['interval=1m', 'range=3mo']) expect(world.sent.filter(({ address }) => address.includes(query)).map(({ stock }) => stock), query).toEqual(stocks);
         const { text, cited } = report(evaluate(result()));
         expect(text).toContain('| HALA | LUDP | 2026-12-29T14:40:00 | 14:50:00 |');
         expect(cited.length).toBeGreaterThan(50);
@@ -160,28 +163,57 @@ describe('AC-2 schedule', () => {
         expect(gaps.every(({ source, cause }) => source === 'finnhub' && cause.includes('paused'))).toBe(true);
     });
 
-    it('goes on with the same file: same places, no round asked twice, same limits', async () => {
-        const world = market({ halts });
+    it.each([120, 4_900])('goes on with the same file after a stop in the middle of requests that take %i ms', async (delay) => {
+        const world = market({ halts, delay });
         const { lines } = await run(plan, world);
-        const until = (time: string) => lines.filter((line) => Date.parse(JSON.parse(line).asked) < at(time));
+        const stopped = async (time: string) => {
+            const stop = world.sent.findLast((one) => one.at < at(time))!.at + 50;
+            vi.setSystemTime(stop + SECOND);
+            const next = market({ halts, delay });
+            const { result } = await run(plan, next, lines.filter((line) => Date.parse(JSON.parse(line).received) < stop));
+            const all = [...world.sent.filter((one) => one.at < stop), ...next.sent];
+            expect(most(timesOf(all, 'finnhub.io'), MINUTE)).toBeLessThanOrEqual(24);
+            expect(most(timesOf(all, 'www.nasdaqtrader.com'), MINUTE)).toBe(1);
+            return { next, ...evaluate(result()) };
+        };
+        const early = await stopped('14:05:21');
+        expect(early.missedRounds).toEqual([]);
+        expect(askedAt(early.next.sent, '14:05:21', '14:10:00').length).toBeLessThanOrEqual(21 - 7);
 
-        vi.setSystemTime(at('14:05:28'));
-        const early = market({ halts });
-        await run(plan, early, until('14:05:20'));
-        expect(askedAt(early.sent, '14:05:28', '14:10:00')).toHaveLength(21 - 8);
-        const joined = [...timesOf(world.sent, 'finnhub.io').filter((time) => time < at('14:05:20')), ...timesOf(early.sent, 'finnhub.io')];
-        expect(most(joined, MINUTE)).toBeLessThanOrEqual(24);
-
-        vi.setSystemTime(at('15:40:10'));
-        const late = market({ halts });
-        await run(plan, late, until('15:39:50'));
-        expect(askedAt(late.sent, '15:41:00', '15:41:30').slice(0, 11)).toEqual([...FIXED, 'KO', 'F', 'AIDX', 'JEM', 'TMQ', 'GSM']);
-        expect(most([...timesOf(world.sent, 'finnhub.io').filter((time) => time < at('15:39:50')), ...timesOf(late.sent, 'finnhub.io')], MINUTE)).toBeLessThanOrEqual(24);
-        expect(most([...timesOf(world.sent, 'www.nasdaqtrader.com').filter((time) => time < at('15:39:50')), ...timesOf(late.sent, 'www.nasdaqtrader.com')], MINUTE)).toBe(1);
+        const late = await stopped('15:39:51');
+        expect(late.gaps).toEqual([]);
+        expect(askedAt(late.next.sent, '15:43:00', '15:43:30')).toEqual(expect.arrayContaining([...FIXED, 'KO', 'F', 'AIDX', 'JEM', 'TMQ', 'GSM']));
     });
 
     it.each([
+        ['an adjusted previous close', 'finnhub.io', () => quote(4.4, { pc: 0.4382, t: Date.now() })],
+        ['a listed split', 'query1.finance.yahoo.com', () => chart(4.4, Date.now(), [{ at: at('14:30:00') }])],
+        ['an opening price with volume', 'query1.finance.yahoo.com', () => chart(4.4, Date.now(), [{ at: at('14:30:00'), volume: 0 }], { into: 1, from: 10 })],
+    ])('keeps a split stock in its place at 15:30 while it lacks %s', async (_, source, body) => {
+        const world = market({ change: ({ stock, host }) => (stock === 'DUO' && host === source ? new Response(body()) : null) });
+        const { result } = await run(plan, world);
+        expect(evaluate(result()).holders[1].slice(5, 9)).toEqual(['KO', 'DUO', 'AIDX', 'JEM']);
+    });
+
+    it('reads the 1-minute bars again 20 minutes later when one stock failed', async () => {
+        const world = market({ change: ({ stock, address, at: now }) => (stock === 'KMAR' && address.includes('interval=1m') && now < at('16:10:00') ? new Response('', { status: 503 }) : null) });
+        const { result } = await run(plan, world);
+        expect(world.sent.filter(({ stock, address }) => stock === 'KMAR' && address.includes('interval=1m')).map(({ at: now }) => clock(now).slice(0, 5))).toEqual(['16:05', '16:25']);
+        expect(evaluate(result()).a.rows.find(({ stock }) => stock === 'KMAR')!.verdict).toBe('yes');
+    });
+
+    it.each([['no such stock', 'query1.finance.yahoo.com', () => new Response('', { status: 404 })], ['a price of zero', 'finnhub.io', () => new Response(quote(0))]])(
+        'keeps a cheap stock and a halted one in their places after one stray answer with %s', async (_, source, body) => {
+            const list = [{ symbol: 'HALA', from: at('15:00:00'), to: at('15:25:00') }];
+            const world = market({ halts: list, change: ({ stock, host, at: now }) => (['TMQ', 'HALA'].includes(stock) && host === source && now >= at('15:10:00') && now < at('15:10:30') ? body() : null) });
+            const { result } = await run(plan, world);
+            expect(askedAt(world.sent, '15:12:00', '15:12:30')).toEqual(expect.arrayContaining(['TMQ', 'GSM', 'HALA']));
+            expect(evaluate(result()).holders[1].slice(9)).toEqual(['TMQ', 'GSM']);
+        });
+
+    it.each([
         ['costs more than $5', { change: ({ stock, host }: Sent) => (stock === 'TMQ' && host === 'finnhub.io' ? new Response(quote(5.01)) : null) }],
+        ['costs less than $1', { change: ({ stock, host }: Sent) => (stock === 'TMQ' && host === 'finnhub.io' ? new Response(quote(0.99)) : null) }],
         ['has a split that day', { change: ({ stock, address }: Sent) => (stock === 'TMQ' && address.includes('range=5d') ? new Response(chart(3, at('14:00:00'), [], { into: 1, from: 5 })) : null) }],
         ['is halted', { halts: [{ symbol: 'TMQ', from: at('13:00:00'), to: at('17:00:00') }] }],
     ])('gives the place of a cheap stock that %s to the next reserve', async (_, setting) => {
@@ -214,7 +246,7 @@ describe('AC-2 schedule', () => {
         vi.setSystemTime(at('20:57:00'));
         const closing = planOfClosing(DAY);
         const world = market({ change: ({ stock }) => (stock === 'JPM' ? new TypeError('fetch failed') : null) });
-        const { result } = await run(closing, world);
+        const { lines, result } = await run(closing, world);
         const finnhub = world.sent.filter(({ host }) => host === 'finnhub.io');
         expect(most(finnhub.map(({ at: now }) => now), MINUTE)).toBeLessThanOrEqual(24);
         expect(finnhub).toHaveLength(12 * 49);
@@ -223,6 +255,11 @@ describe('AC-2 schedule', () => {
         const { rows } = evaluateClosing(result());
         expect(rows.find(({ stock }: { stock: string }) => stock === 'JPM')).toMatchObject({ verdict: 'not seen', sides: [{ asked: 49, read: [] }, { asked: 49, read: [] }] });
         expect(rows.find(({ stock }: { stock: string }) => stock === 'BRK.A')!.verdict).toBe('yes');
+
+        vi.setSystemTime(at('23:10:00'));
+        const late = await run(closing, market(), lines.filter((line) => Date.parse(JSON.parse(line).slot) < at('22:00:00')));
+        expect(JSON.parse(late.lines.at(-1)!).asked.slice(11, 16)).toBe('23:10');
+        expect(evaluateClosing(late.result()).rows[0]).toMatchObject({ stock: 'AAPL', verdict: 'yes' });
     });
 });
 
@@ -261,6 +298,14 @@ describe('AC-1 evaluation', () => {
             expect(quotes(['14:20:00', 3.104])).toMatchObject({ row: null, answer: 'not seen' });
         });
 
+        it('gives no row for what was not seen at the opening or cannot be compared', () => {
+            expect(quotes(['14:20:00', 0.1552], ['14:32:00', 3.104])).toMatchObject({ row: null, answer: 'not seen' });
+            expect(quotes(['14:20:00', 3.104], ['14:50:00', 3.104])).toMatchObject({ row: 5 });
+            expect(quotes(['14:20:00', 3.104], ['14:30:05', 3.104], ['14:31:05', 0])).toMatchObject({ row: 5 });
+            const other = [line('finnhub', 'ABCD', '14:20:00', quote(5, { pc: 5 })), line('finnhub', 'ABCD', '14:30:05', quote(5, { pc: 50 }))];
+            expect(judge(other, { splits: readStocks('ABCD=1:10') }).c).toMatchObject({ row: null, answer: 'not seen' });
+        });
+
         it('takes the ratio from Yahoo when none was given', () => {
             const lines = [line('finnhub', 'BOXL', '14:31:00', quote(3.1, { pc: 3.104 })), line('yahoo', 'BOXL', '14:40:00', chart(3.1, at('14:39:00'), [], { into: 1, from: 20 }))];
             expect(judge(lines, { splits: readStocks('BOXL') }).c).toMatchObject({ row: 5, splits: [{ ratio: { into: 1, from: 20 } }] });
@@ -280,6 +325,25 @@ describe('AC-1 evaluation', () => {
             expect(kmar(moving).verdict).toBe('not seen');
         });
 
+        it('takes a time within a minute of a minute with trades, and lets BRK.A alone decide nothing', () => {
+            const verdict = (t: string) => kmar([line('finnhub', 'KMAR', '14:50:00', quote(30.72, { t: at(t) })), bars({ at: at('14:41:00') })]).verdict;
+            expect(['14:39:59', '14:40:00', '14:43:00', '14:43:01'].map(verdict)).toEqual(['no', 'yes', 'yes', 'no']);
+            const alone = judge([line('finnhub', 'BRK.A', '14:50:00', quote(884805, { t: at('14:49:00') })), line('minutes', 'BRK.A', '16:05:30', chart(884805, at('16:00:00'), []))]).a;
+            expect(alone.rows.find(({ stock }) => stock === 'BRK.A')!.verdict).toBe('no');
+            expect(alone).toMatchObject({ quiet: 'not seen', answer: 'not seen' });
+        });
+
+        it('names the row of the table in 5.6 for both times together', () => {
+            const seen = (source: string, halted: string) => [
+                ...['AAPL', 'SPY'].map((stock) => [stock, '14:44:50']), ['KMAR', '14:41:30'], ['HALA', halted],
+            ].map(([stock, t]) => line(source, stock, '14:45:00', source === 'finnhub' ? quote(5, { t: at(t) }) : chart(5, at(t))));
+            const rows = (finnhub: string, yahoo: string) => judge([
+                line('nasdaq', undefined, '14:41:00', feed([{ symbol: 'HALA', from: at('14:40:00') }])), ...seen('finnhub', finnhub), ...seen('yahoo', yahoo),
+                ...['KMAR', 'HALA'].map((stock) => line('minutes', stock, '16:05:30', chart(5, at('16:00:00'), [{ at: at('14:41:00') }, { at: at('14:39:00') }]))),
+            ]).rows;
+            expect([rows('14:40:00', '14:40:00'), rows('14:41:30', '14:40:00'), rows('14:41:30', '14:41:30')]).toEqual([[1], [2], [4]]);
+        });
+
         it('wants 95% of the answers of busy stocks to be at most 60 seconds old', () => {
             const busy = (late: number) => ['AAPL', 'SPY'].flatMap((stock) => Array.from({ length: 100 }, (_, i) =>
                 line('yahoo', stock, at('14:31:00') + i * 30 * SECOND, chart(300, at('14:31:00') + i * 30 * SECOND - (i < late ? 61 : 10) * SECOND))));
@@ -296,6 +360,8 @@ describe('AC-1 evaluation', () => {
             expect(halted(['14:56:00', '14:55:01'])).toMatchObject({ halted: 'not seen' });
             const open = judge([list[0], line('finnhub', 'HALA', '15:50:00', quote(5, { t: at('14:40:00') }))]).a;
             expect(open).toMatchObject({ halted: 'yes', halts: [{ resumesAt: null }] });
+            const since = line('nasdaq', undefined, '14:26:00', feed([{ symbol: 'LONG', from: at('14:30:00') - 5 * 24 * 60 * MINUTE }]));
+            expect(judge([since, line('finnhub', 'LONG', '14:40:00', quote(5, { t: at('14:30:00') }))]).a.halted).toBe('no');
         });
     });
 
@@ -304,10 +370,11 @@ describe('AC-1 evaluation', () => {
         const kool = (...lines: Line[]) => judge(lines).d.openings.find(({ stock }) => stock === 'KOOL')!;
 
         it('holds when what Yahoo gives from 14:32 never changes', () => {
-            expect(kool(yahoo('14:30:30', 13.1), yahoo('14:32:00', 13.2), yahoo('15:32:00', 13.2))).toMatchObject({ verdict: 'yes', yahoo: { changes: [{ was: 13.1, open: 13.2 }] } });
+            expect(kool(yahoo('14:31:30', 13.1), yahoo('14:32:00', 13.2), yahoo('15:32:00', 13.2))).toMatchObject({ verdict: 'yes', yahoo: { changes: [{ was: 13.1, open: 13.2 }] } });
             expect(kool(yahoo('14:32:00', 13.2), yahoo('15:32:00', 13.3)).verdict).toBe('no');
             expect(kool(yahoo('14:32:00', 13.2, 0), yahoo('15:32:00', 13.2)).verdict).toBe('not seen');
             expect(kool(yahoo('15:32:00', 13.2)).verdict).toBe('not seen');
+            expect(kool(yahoo('14:32:00', 13.2)).verdict).toBe('not seen');
         });
     });
 
@@ -405,6 +472,13 @@ describe('AC-1 closing prices', () => {
         expect(result).toMatchObject({ answer: 'no', from: at('23:00:00') });
         expect(result.rows[0].sides[0].changes).toMatchObject([{ was: 102, close: 100 }, { was: 100, close: 102 }]);
         expect(result.rows[0].apart.map(({ verdict }: { verdict: string }) => verdict)).toEqual(['no', 'yes']); // 104.04 is exactly 2% above 102
+    });
+
+    it('never takes the price of another day for the closing price', () => {
+        const { rows } = judge({ '21:20': 102, '23:00': 102 });
+        expect(rows[0].verdict).toBe('yes');
+        const stale = JSON.stringify({ source: 'finnhub', stock: 'AAPL', slot: `${DAY}T23:00:00Z`, asked: `${DAY}T23:00:00Z`, received: `${DAY}T23:00:00Z`, status: 200, raw: quote(102, { t: at('21:00:00') - 24 * 60 * MINUTE }) });
+        expect(evaluateClosing(readRun(`${JSON.stringify({ plan })}\n${stale}`)).rows[0].sides[0]).toMatchObject({ final: { close: null }, verdict: 'not seen' });
     });
 
     it('says not seen without an answer at 23:00 or at 21:20', () => {

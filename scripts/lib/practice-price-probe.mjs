@@ -44,7 +44,7 @@ export function planOfDay(day, { splits = [], cheap = CHEAP } = {}) {
 /** Around the close: every minute until `pause`, and once more at `last`, when the prices are taken as final. */
 export function planOfClosing(day) {
     const at = timeOn(day);
-    return { day, stocks: CLOSING, start: at('20:58'), due: at('21:20'), pause: at('21:46'), last: at('23:00'), end: at('23:01') };
+    return { day, stocks: CLOSING, start: at('20:58'), due: at('21:20'), pause: at('21:46'), last: at('23:00'), end: at('23:59') };
 }
 
 /** The same steps in a few minutes. */
@@ -123,7 +123,7 @@ const openingOf = (chart, day) => {
 // ---- Whom to ask ----
 
 /** What the schedule has to remember. It is filled from the lines, so a run that starts again knows it too. */
-const newMemory = () => ({ finnhubAsked: [], haltsAsked: 0, lastAsked: new Map(), pausedUntil: 0, halts: new Map(), unknown: new Set(), unfit: new Set(), shown: new Map() });
+const newMemory = () => ({ finnhubAsked: [], haltsAsked: 0, lastAsked: new Map(), pausedUntil: 0, halts: new Map(), known: new Set(), unknown: new Set(), unfit: new Set(), shown: new Map() });
 
 function noteAsked(memory, { source, stock, asked, failure }) {
     if (source === 'nasdaq') memory.haltsAsked = asked;
@@ -138,8 +138,13 @@ function inOrderOfListing(known, halts) {
 
 function noteAnswer(memory, plan, { source, stock, status, received, resets, reading }) {
     if (source === 'finnhub' && status === 429) memory.pausedUntil = resets ? Date.parse(resets) : received + MINUTE;
-    if (reading.why === 'no price' || (source === 'yahoo' && status === 404)) memory.unknown.add(stock);
-    if (plan.stocks || !reading.ok) return;
+    if (plan.stocks) return;
+    if (reading.ok) memory.known.add(`${source} ${stock}`);
+    if ((reading.why === 'no price' || (source === 'yahoo' && status === 404)) && !memory.known.has(`${source} ${stock}`)) {
+        memory.unknown.add(stock);
+        if (received < plan.live) memory.unfit.add(stock);
+    }
+    if (!reading.ok) return;
     if (source === 'nasdaq') memory.halts = inOrderOfListing(memory.halts, reading.halts);
     if (received < plan.live) {
         if (source === 'finnhub' && (reading.price < 1 || reading.price > 5)) memory.unfit.add(stock);
@@ -160,7 +165,7 @@ function noteAnswer(memory, plan, { source, stock, status, received, resets, rea
 
 /** The cheap stocks of places 11 and 12: $1 to $5, not halted and without a split when places are given at 14:25. */
 const cheapHolders = (plan, memory) => plan.cheap
-    .filter((stock) => !memory.unfit.has(stock) && !memory.unknown.has(stock) && !plan.splits.some(({ symbol }) => symbol === stock)).slice(0, 2);
+    .filter((stock) => !memory.unfit.has(stock) && !plan.splits.some(({ symbol }) => symbol === stock)).slice(0, 2);
 
 /** Places 1 to 9, 11 and 12. At the change of places a split stock that has shown everything makes room for an often traded one. */
 function placeHolders(plan, memory, now) {
@@ -199,6 +204,12 @@ export async function runProbe({ plan, before = [], key, fetch, write, log = () 
     const memory = newMemory();
     for (const entry of before.toSorted((a, b) => a.asked - b.asked)) noteAsked(memory, entry);
     for (const entry of before) noteAnswer(memory, plan, entry);
+    if (before.length) {
+        // Requests under way when the script was stopped left no line: they count as sent now
+        const now = Date.now();
+        memory.finnhubAsked = [...memory.finnhubAsked, ...Array(Math.ceil(timeLimitMs / GAP) + 1).fill(now)].slice(-FINNHUB_A_MINUTE);
+        memory.haltsAsked = now;
+    }
     const pending = new Set();
     const count = {};
 
@@ -255,12 +266,13 @@ export async function runProbe({ plan, before = [], key, fetch, write, log = () 
             await request('nasdaq', undefined, Date.now(), HALTS_URL);
         }
     }
-    /** Reads the 1-minute bars of every stock; false when the busy ones still lack the last minute. */
+    /** Reads the 1-minute bars of every stock; false when some could not be read or the busy ones lack the last minute. */
     async function askMinutes() {
         let complete = true;
         for (const stock of memory.lastAsked.keys()) {
-            const { reading } = await request('minutes', stock, Date.now(), minutesUrl(yahooChartSymbol(stock)), CHART_HEADERS);
-            if (BUSY.includes(stock)) complete &&= reading.ok && reading.bars.some(({ at, volume }) => volume && at >= plan.end - MINUTE);
+            const { reading, status } = await request('minutes', stock, Date.now(), minutesUrl(yahooChartSymbol(stock)), CHART_HEADERS);
+            if (!reading.ok) complete &&= status === 404;
+            else if (BUSY.includes(stock)) complete &&= reading.bars.some(({ at, volume }) => volume && at >= plan.end - MINUTE);
         }
         return complete;
     }
@@ -270,12 +282,12 @@ export async function runProbe({ plan, before = [], key, fetch, write, log = () 
     }
 
     await Promise.all([askStocks(), plan.stocks ? null : askHalts()]);
-    await until(plan.end);
+    if (!plan.stocks) await until(plan.end);
     await Promise.all(pending);
     if (plan.stocks) return;
     await askDays();
     if (!(await askMinutes()) && plan.open < plan.end) {
-        log('The last 1-minute bars are missing; they are read again 20 minutes after the end');
+        log('1-minute bars are missing; they are read again 20 minutes after the end');
         await until(plan.end + 20 * MINUTE);
         await askMinutes();
     }
@@ -381,10 +393,10 @@ export function evaluate({ plan, entries, broken = 0 }) {
             return row;
         });
         const halted = haltsAsked.map((halt) => {
-            const [from, to] = [Math.max(halt.haltedAt + 15 * SECOND, plan.open), halt.resumesAt ?? Infinity];
+            const [from, to] = [halt.haltedAt + 15 * SECOND, halt.resumesAt ?? Infinity];
             const open = answers(source, halt.symbol).filter(({ received }) => received >= plan.open);
             const during = open.filter(({ received }) => received > from && received < to);
-            const moved = open.filter(({ reading }) => reading.tradedAt > from && reading.tradedAt < to);
+            const moved = open.filter(({ reading }) => reading.tradedAt >= plan.open && reading.tradedAt > from && reading.tradedAt < to);
             return { ...halt, during, moved, verdict: moved.length ? NO : during.length ? YES : NOT_SEEN };
         });
         const parts = {
@@ -401,12 +413,13 @@ export function evaluate({ plan, entries, broken = 0 }) {
     const splits = plan.splits.map((split) => {
         const listings = answers('yahoo', split.symbol).map((entry) => ({ entry, listed: splitOf(entry.reading, plan.day) }));
         const ratio = split.from ? split : listings.find(({ listed }) => listed)?.listed;
-        const closes = answers('finnhub', split.symbol).map((entry) => ({ entry, shows: closeShown(split.symbol, entry.reading.previousClose, ratio) }));
+        const closes = answers('finnhub', split.symbol).filter(({ reading }) => reading.previousClose !== null).map((entry) => ({ entry, shows: closeShown(split.symbol, entry.reading.previousClose, ratio) }));
         const around = (list) => ({ before: list.findLast(({ entry }) => entry.asked < plan.open), after: list.find(({ entry }) => entry.asked >= plan.open) });
         const adjusted = closes.find(({ shows }) => shows === 'adjusted');
         const [pc, list] = [around(closes), around(listings)];
         const lost = adjusted && closes.some(({ entry, shows }) => entry.asked > adjusted.entry.asked && shows !== 'adjusted');
-        const row = !ratio || !pc.after ? null : lost || !adjusted ? 7 : pc.after.shows === 'adjusted' ? 5 : 6;
+        const isEarly = pc.before?.shows === 'adjusted' || pc.after?.entry.asked < plan.open + 2 * MINUTE;
+        const row = !ratio || !pc.after || !CLOSES[split.symbol] ? null : lost || !adjusted ? 7 : pc.after.shows !== 'adjusted' ? 6 : isEarly ? 5 : null;
         return { symbol: split.symbol, ratio, adjusted, listed: listings.find(({ listed }) => listed), pc, list, row, count: closes.length + listings.length };
     });
     const judged = splits.filter(({ row }) => row);
@@ -430,7 +443,7 @@ export function evaluate({ plan, entries, broken = 0 }) {
         const { read, changes } = yahoo;
         const settled = read.find(({ entry }) => entry.asked >= settle && entry.asked < settle + 5 * MINUTE);
         const traded = minutes.get(stock)?.some(({ at, volume }) => volume && at < plan.open + MINUTE);
-        const verdict = !settled || (settled.open === null && !traded) ? NOT_SEEN
+        const verdict = !settled || settled === read.at(-1) || (settled.open === null && !traded) ? NOT_SEEN
             : settled.open === null || changes.some(({ entry }) => entry.asked > settled.entry.asked) ? NO : YES;
         return { stock, finnhub, yahoo, settled, count: read.filter(({ entry }) => entry.asked >= settle).length, verdict };
     });
@@ -480,12 +493,11 @@ export function evaluate({ plan, entries, broken = 0 }) {
     });
     const openingPairs = [...OFTEN, ...cheap].flatMap((stock) => {
         const own = pairs.filter((pair) => pair.stock === stock && pair.at >= plan.open);
-        const row = openings.find((one) => one.stock === stock);
         const marks = LATER.includes(stock) ? own.slice(0, 1).map(({ at }) => at) : [2, 15, 30].map((after) => plan.open + after * MINUTE);
         return marks.map((mark) => {
             const pair = own.find(({ at }) => at >= mark && at < mark + 2 * MINUTE);
-            const [ours, theirs] = ['finnhub', 'yahoo'].map((source) => row?.[source].read.find(({ entry }) => entry === pair?.[source])?.open ?? null);
-            if (ours === null || theirs === null) return { stock, mark, pair, verdict: NOT_SEEN };
+            const [ours, theirs] = [pair?.finnhub.reading.open ?? null, pair && openingOf(pair.yahoo.reading, plan.day)];
+            if (ours === null || !theirs) return { stock, mark, pair, verdict: NOT_SEEN };
             return { stock, mark, pair, finnhub: ours, yahoo: theirs, apart: percentApart(theirs, ours), verdict: isBeyond(theirs, ours, 2) ? NO : YES };
         });
     });
@@ -603,7 +615,7 @@ export function report(result) {
     const opening = ({ first }) => (first ? `${first.open} at ${clockTime(first.entry.received)} ${cite(first.entry)}` : 'never');
     const changes = (side) => few(side.changes, ({ entry, open, was }) => `${was} → ${open} at ${clockTime(entry.received)} ${cite(entry)}`);
     out.push('## (d) Opening prices', '', ...table(
-        ['Stock', 'Yahoo’s opening with volume', 'Changes', 'Finnhub’s `o` of the day', 'Changes', 'Yahoo from 14:32', 'Final from then on'],
+        ['Stock', 'Yahoo’s opening with volume', 'Changes', 'Finnhub’s `o` left the value of before', 'Changes', 'Yahoo from 14:32', 'Final from then on'],
         d.openings.filter(({ yahoo, finnhub }) => yahoo.read.length || finnhub.read.length).map(({ stock, yahoo, finnhub, settled, verdict }) =>
             [stock, opening(yahoo), changes(yahoo), opening(finnhub), changes(finnhub), settled ? `${settled.open ?? 'nothing yet'} ${cite(settled.entry)}` : 'not asked', verdict]),
     ));

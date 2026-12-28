@@ -28,13 +28,28 @@ function writeReport(name) {
     console.log(text);
 }
 
+function isRunning(pid) {
+    try {
+        return process.kill(pid, 0);
+    } catch {
+        return false;
+    }
+}
+
+/** Two starts at once would ask twice as often as the sources allow. */
+function holdAlone(file) {
+    const other = existsSync(file) ? Number(readFileSync(file, 'utf8')) : 0;
+    if (other && isRunning(other)) throw new Error(`Process ${other} still writes this run. Stop it first`);
+    writeFileSync(file, String(process.pid));
+}
+
 async function main() {
     const { values } = parseArgs({
         options: { splits: { type: 'string' }, cheap: { type: 'string' }, name: { type: 'string' }, trial: { type: 'string' }, closing: { type: 'boolean' }, evaluate: { type: 'boolean' } },
     });
-    const { closing, name = closing ? `${DAY}-closing` : DAY } = values;
+    const { closing, trial, name = [DAY, closing && 'closing', trial && 'trial'].filter(Boolean).join('-') } = values;
     if (!/^[\w-]+$/.test(name)) throw new Error('--name takes letters, digits, - and _');
-    const minutes = values.trial === undefined ? null : Number(values.trial);
+    const minutes = trial === undefined ? null : Number(trial);
     if (minutes !== null && !(minutes >= 2)) throw new Error('--trial takes a number of minutes, 2 or more');
     const given = {
         ...(values.splits !== undefined && { splits: readStocks(values.splits) }),
@@ -54,6 +69,7 @@ async function main() {
     }
     const key = process.env.FINNHUB_API_KEY;
     if (!key) throw new Error('Set FINNHUB_API_KEY');
+    holdAlone(`${FOLDER}${name}.pid`);
     const now = Date.now();
     const planned = closing ? planOfClosing(minutes ? newYorkDay(now) : DAY) : planOfDay(DAY, given);
     // Only what is new is written, so a run that goes on keeps its times and can still be given a ratio

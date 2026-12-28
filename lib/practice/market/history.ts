@@ -30,6 +30,8 @@ type ChartJson = {
 } | null;
 
 const positive = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null);
+// Unix seconds as ms, null beyond the last moment a Date can hold
+const moment = (value: unknown) => ((positive(value) ?? Infinity) <= 8.64e12 ? (value as number) * 1000 : null);
 
 // Yahoo sends 32-bit prices: 138.65499877929688 stands for 138.655, the shortest number that rounds to the same 32 bits
 function price(value: unknown): number | null {
@@ -54,14 +56,14 @@ export function readChart(text: string): Chart | UnreadChart {
     if (results === null || (Array.isArray(results) && results.length === 0)) return { ok: false, why: 'empty' };
     const result = Array.isArray(results) ? results[0] : null;
     const times = result?.timestamp ?? [];
-    if (!result?.meta || typeof result.meta !== 'object' || !Array.isArray(times) || !times.every(positive)) return { ok: false, why: 'wrong shape' };
+    if (!result?.meta || typeof result.meta !== 'object' || !Array.isArray(times) || !times.every(moment)) return { ok: false, why: 'wrong shape' };
 
     const columns = result.indicators?.quote?.[0];
     const cell = (name: string, i: number): unknown => (columns?.[name] as unknown[] | undefined)?.[i];
-    const bars = times.map((seconds: number, i): Bar => {
+    const bars = times.map((seconds, i): Bar => {
         const volume = cell('volume', i);
         return {
-            at: seconds * 1000,
+            at: moment(seconds)!,
             open: price(cell('open', i)),
             high: price(cell('high', i)),
             low: price(cell('low', i)),
@@ -70,11 +72,10 @@ export function readChart(text: string): Chart | UnreadChart {
         };
     });
     const splits = Object.values(result.events?.splits ?? {}).flatMap((split): Split[] => {
-        const [seconds, from, into] = [positive(split?.date), positive(split?.denominator), positive(split?.numerator)];
-        return seconds && from && into ? [{ at: seconds * 1000, from, into }] : [];
+        const [at, from, into] = [moment(split?.date), positive(split?.denominator), positive(split?.numerator)];
+        return at && from && into ? [{ at, from, into }] : [];
     });
-    const seconds = positive(result.meta.regularMarketTime);
-    return { ok: true, price: price(result.meta.regularMarketPrice), tradedAt: seconds && seconds * 1000, bars, splits };
+    return { ok: true, price: price(result.meta.regularMarketPrice), tradedAt: moment(result.meta.regularMarketTime), bars, splits };
 }
 
 const newYorkDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
