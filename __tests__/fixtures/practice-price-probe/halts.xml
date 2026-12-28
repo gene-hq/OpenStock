@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:ndaq="http://www.nasdaqtrader.com/">
+  <channel>
+    <ndaq:numItems>2</ndaq:numItems>
+    <item>
+      <ndaq:HaltDate>12/28/2026</ndaq:HaltDate>
+      <ndaq:HaltTime>15:51:57.156</ndaq:HaltTime>
+      <ndaq:IssueSymbol>TDTH</ndaq:IssueSymbol>
+      <ndaq:Market>NASDAQ</ndaq:Market>
+      <ndaq:ReasonCode>LUDP</ndaq:ReasonCode>
+      <ndaq:ResumptionDate>12/28/2026</ndaq:ResumptionDate>
+      <ndaq:ResumptionTradeTime>16:00:00</ndaq:ResumptionTradeTime>
+    </item>
+    <item>
+      <ndaq:HaltDate>12/24/2026</ndaq:HaltDate>
+      <ndaq:HaltTime>16:50:00.000</ndaq:HaltTime>
+      <ndaq:IssueSymbol>VRNS</ndaq:IssueSymbol>
+      <ndaq:Market>NASDAQ</ndaq:Market>
+      <ndaq:ReasonCode>T12</ndaq:ReasonCode>
+      <ndaq:ResumptionDate />
+      <ndaq:ResumptionTradeTime />
+    </item>
+  </channel>
+</rss>
