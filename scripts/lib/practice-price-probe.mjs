@@ -324,7 +324,8 @@ export function evaluate({ plan, entries, broken = 0 }) {
         const within = entries.filter(({ asked }) => asked >= from && asked < to);
         const failed = within.filter((entry) => entry.source === source && entry.stock === stock && !entry.reading.ok).map(({ reading }) => reading.why);
         if (failed.length) return unique(failed).map((why) => `${why} ×${failed.filter((other) => other === why).length}`).join(', ');
-        return within.length ? 'not asked' : 'the script was not running';
+        const moments = [from, ...within.map(({ asked }) => asked).sort((a, b) => a - b), to];
+        return moments.some((at, i) => at - moments[i - 1] > 1.5 * MINUTE) ? 'the script was not running' : 'not asked';
     };
 
     // Criterion 4: every 5-minute round, then no silence above 2 minutes for whoever holds a place that is not shared
