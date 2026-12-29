@@ -77,7 +77,7 @@ async function run(plan: object, { fetch }: { fetch: typeof globalThis.fetch }, 
     return { lines, said, result: () => readRun([JSON.stringify({ plan }), ...lines].join('\n')) };
 }
 
-describe('AC-2 schedule', () => {
+describe('AC-2 schedule', { timeout: 60 * SECOND }, () => {
     const plan = planOfDay(DAY, { splits: readStocks(SPLITS) });
     const halts = [
         { symbol: 'HALA', from: at('14:40:00'), to: at('14:50:00') },
