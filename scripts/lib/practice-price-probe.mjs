@@ -302,14 +302,18 @@ const atRank = (sorted, perMille) => sorted[Math.max(0, Math.ceil((perMille * so
 const sum = (numbers) => numbers.reduce((a, b) => a + b, 0);
 const changesIn = (list, name) => list.flatMap((one, i) => (i && one[name] !== list[i - 1][name] ? [{ ...one, was: list[i - 1][name] }] : []));
 
+// The table in section 5.6 of the technical design
 const ROWS = {
-    1: 'Finnhub’s `t` follows real trades and stands still during a halt',
-    2: 'Finnhub’s `t` moves without trades, Yahoo’s is right',
-    3: 'Yahoo’s time is late by more than 1 minute for busy stocks',
-    4: 'Neither is right',
-    5: '`pc` is adjusted for today’s splits by the opening',
-    6: '`pc` is adjusted only later in the morning',
-    7: '`pc` cannot be trusted at all',
+    follows: 'Finnhub’s `t` follows real trades and stands still during a halt',
+    moves: 'Finnhub’s `t` moves without trades, Yahoo’s is right',
+    late: 'Yahoo’s time is late by more than 1 minute for busy stocks',
+    neither: 'Neither is right',
+    within: 'At least 99.5% of the readings of healthy stocks are within 1%',
+    fewer: 'Fewer are',
+    byOpening: '`pc` is adjusted for today’s splits by the opening',
+    inTheMorning: '`pc` is adjusted only later in the morning',
+    never: '`pc` cannot be trusted at all',
+    apart: 'The two openings differ by more than 2% at 9:32 but not later',
 };
 
 export function evaluate({ plan, entries, broken = 0 }) {
@@ -374,14 +378,15 @@ export function evaluate({ plan, entries, broken = 0 }) {
         const rows = stocks.map((stock) => {
             const open = answers(source, stock).filter(({ received }) => received >= plan.open);
             const ages = open.map(({ received, reading }) => received - (reading.tradedAt ?? 0)).sort((a, b) => a - b);
-            const row = { stock, count: open.length, median: atRank(ages, 500), late: atRank(ages, 950), verdict: NOT_SEEN, moved: [], unmatched: [], behind: 0 };
+            const row = { stock, count: open.length, median: atRank(ages, 500), late: atRank(ages, 950), verdict: NOT_SEEN, without: NOT_SEEN, moved: [], unmatched: [], behind: 0 };
             if (!open.length) return row;
             row.first = open[0];
             row.last = open.at(-1);
             row.oldest = open.reduce((one, other) => (other.received - other.reading.tradedAt > one.received - one.reading.tradedAt ? other : one));
             if (BUSY.includes(stock)) {
                 const fresh = ages.filter((age) => age <= MINUTE).length;
-                return { ...row, fresh, verdict: fresh * 100 >= open.length * 95 ? YES : NO };
+                const verdict = fresh * 100 >= open.length * 95 ? YES : NO;
+                return { ...row, fresh, verdict, without: verdict };
             }
             const bars = minutes.get(stock);
             if (!bars) return row;
@@ -390,7 +395,9 @@ export function evaluate({ plan, entries, broken = 0 }) {
             row.unmatched = row.moved.filter(({ reading }) => !isNear(traded, reading.tradedAt)).map((entry) => ({ ...entry, small: isNear(bars, entry.reading.tradedAt) }));
             // Answers that still show an older trade a full minute after a minute with trades was over
             row.behind = open.filter(({ received, reading }) => traded.some(({ at }) => at + 2 * MINUTE <= received && at > reading.tradedAt)).length;
-            row.verdict = row.unmatched.length || (!row.moved.length && row.behind) ? NO : YES;
+            const isWrong = !row.moved.length && row.behind;
+            row.verdict = isWrong || row.unmatched.length ? NO : YES;
+            row.without = isWrong || row.unmatched.some(({ small }) => !small) ? NO : YES;
             return row;
         });
         const halted = haltsAsked.map((halt) => {
@@ -400,12 +407,16 @@ export function evaluate({ plan, entries, broken = 0 }) {
             const moved = open.filter(({ reading }) => reading.tradedAt >= plan.open && reading.tradedAt > from && reading.tradedAt < to);
             return { ...halt, during, moved, verdict: moved.length ? NO : during.length ? YES : NOT_SEEN };
         });
-        const parts = {
-            busy: allOf(rows.filter(({ stock }) => BUSY.includes(stock)).map(({ verdict }) => verdict)),
-            quiet: anyOf(rows.filter(({ stock }) => ![...BUSY, 'BRK.A'].includes(stock)).map(({ verdict }) => verdict)),
-            halted: anyOf(halted.map(({ verdict }) => verdict)),
+        const judge = (name) => {
+            const parts = {
+                busy: allOf(rows.filter(({ stock }) => BUSY.includes(stock)).map((row) => row[name])),
+                quiet: anyOf(rows.filter(({ stock }) => ![...BUSY, 'BRK.A'].includes(stock)).map((row) => row[name])),
+                halted: anyOf(halted.map(({ verdict }) => verdict)),
+            };
+            return { ...parts, answer: allOf(Object.values(parts)) };
         };
-        return { rows, halts: halted, ...parts, answer: allOf(Object.values(parts)), count: sum(rows.map(({ count }) => count)) };
+        // `without`: the answer when times whose 1-minute bar shows no volume do not count against the source
+        return { rows, halts: halted, ...judge('verdict'), without: judge('without').answer, count: sum(rows.map(({ count }) => count)) };
     };
     const a = tradeTimes('finnhub');
     const b = tradeTimes('yahoo');
@@ -420,12 +431,32 @@ export function evaluate({ plan, entries, broken = 0 }) {
         const [pc, list] = [around(closes), around(listings)];
         const lost = adjusted && closes.some(({ entry, shows }) => entry.asked > adjusted.entry.asked && shows !== 'adjusted');
         const isEarly = pc.before?.shows === 'adjusted' || pc.after?.entry.asked < plan.open + 2 * MINUTE;
-        const row = !ratio || !pc.after || !CLOSES[split.symbol] ? null : lost || !adjusted ? 7 : pc.after.shows !== 'adjusted' ? 6 : isEarly ? 5 : null;
-        return { symbol: split.symbol, ratio, adjusted, listed: listings.find(({ listed }) => listed), pc, list, row, count: closes.length + listings.length };
+        const why = !ratio ? 'the ratio is not known' : !CLOSES[split.symbol] ? 'its last close is not known' : !pc.after ? 'no answer after the opening'
+            : adjusted === pc.after && !lost && !isEarly ? 'first asked again more than 2 minutes after the opening, already adjusted' : null;
+        const row = why ? null : lost || !adjusted ? ROWS.never : pc.after.shows !== 'adjusted' ? ROWS.inTheMorning : ROWS.byOpening;
+        return { symbol: split.symbol, ratio, adjusted, listed: listings.find(({ listed }) => listed), pc, list, row, why, count: closes.length + listings.length };
     });
     const judged = splits.filter(({ row }) => row);
-    const worst = judged.length ? Math.max(...judged.map(({ row }) => row)) : null;
-    const c = { splits, row: worst, answer: worst ? (worst === 5 ? YES : NO) : NOT_SEEN, count: sum(judged.map(({ count }) => count)) };
+    const worst = [ROWS.never, ROWS.inTheMorning, ROWS.byOpening].find((name) => judged.some(({ row }) => row === name)) ?? null;
+    const c = { splits, row: worst, answer: worst ? (worst === ROWS.byOpening ? YES : NO) : NOT_SEEN, count: sum(judged.map(({ count }) => count)) };
+
+    // Both sources at the same moment, always in percent of Finnhub's price
+    const isRecent = ({ received, reading }) => reading.tradedAt >= plan.open && received - reading.tradedAt <= 5 * MINUTE;
+    const isHalted = (stock, at) => haltsAsked.some(({ symbol, haltedAt, resumesAt }) => symbol === stock && at >= haltedAt && at < (resumesAt ?? Infinity));
+    const openingsOf = (finnhub, yahoo) => {
+        const ours = finnhub.reading.tradedAt >= plan.open ? finnhub.reading.open : null;
+        const theirs = openingOf(yahoo.reading, plan.day);
+        return ours && theirs ? { finnhub: ours, yahoo: theirs, apart: percentApart(theirs, ours), verdict: isBeyond(theirs, ours, 2) ? NO : YES } : null;
+    };
+    const pairs = stocks.flatMap((stock) => {
+        const priced = answers('yahoo', stock).filter(({ reading }) => reading.price !== null);
+        return answers('finnhub', stock).flatMap((finnhub) => {
+            const yahoo = priced.find(({ asked }) => Math.abs(asked - finnhub.asked) <= SECOND);
+            if (!yahoo) return [];
+            const [price, base] = [yahoo.reading.price, finnhub.reading.price];
+            return [{ stock, at: finnhub.asked, finnhub, yahoo, halted: isHalted(stock, finnhub.asked), recent: isRecent(finnhub) && isRecent(yahoo), apart: percentApart(price, base), cents: centsApart(price, base), above: isBeyond(price, base, 1), opening: openingsOf(finnhub, yahoo) }];
+        });
+    });
 
     // Question (d). Finnhub's `o` carries no date: it is the day's once a trade of the session stands behind it and it left the value of before
     const finnhubOpening = (stock) => {
@@ -446,23 +477,15 @@ export function evaluate({ plan, entries, broken = 0 }) {
         const traded = minutes.get(stock)?.some(({ at, volume }) => volume && at < plan.open + MINUTE);
         const verdict = !settled || settled === read.at(-1) || (settled.open === null && !traded) ? NOT_SEEN
             : settled.open === null || changes.some(({ entry }) => entry.asked > settled.entry.asked) ? NO : YES;
-        return { stock, finnhub, yahoo, settled, count: read.filter(({ entry }) => entry.asked >= settle).length, verdict };
+        const both = pairs.filter((pair) => pair.stock === stock && pair.opening);
+        const agreed = both[both.findLastIndex(({ opening }) => opening.verdict === NO) + 1];
+        const isApart = both.find(({ at }) => at >= settle && at < settle + 2 * MINUTE)?.opening.verdict === NO;
+        return { stock, finnhub, yahoo, settled, count: read.filter(({ entry }) => entry.asked >= settle).length, verdict, compared: both.length, agreed, isApart };
     });
     const d = { openings, answer: anyOf(openings.map(({ verdict }) => verdict)), count: sum(openings.filter(({ verdict }) => verdict !== NOT_SEEN).map(({ count }) => count)) };
 
-    // Question (e), always in percent of Finnhub's price
+    // Question (e)
     const cheap = cheapHolders(plan, memory);
-    const isRecent = ({ received, reading }) => reading.tradedAt >= plan.open && received - reading.tradedAt <= 5 * MINUTE;
-    const isHalted = (stock, at) => haltsAsked.some(({ symbol, haltedAt, resumesAt }) => symbol === stock && at >= haltedAt && at < (resumesAt ?? Infinity));
-    const pairs = stocks.flatMap((stock) => {
-        const priced = answers('yahoo', stock).filter(({ reading }) => reading.price !== null);
-        return answers('finnhub', stock).flatMap((finnhub) => {
-            const yahoo = priced.find(({ slot }) => slot === finnhub.slot);
-            if (!yahoo) return [];
-            const [price, base] = [yahoo.reading.price, finnhub.reading.price];
-            return [{ stock, at: finnhub.asked, finnhub, yahoo, halted: isHalted(stock, finnhub.asked), recent: isRecent(finnhub) && isRecent(yahoo), apart: percentApart(price, base), cents: centsApart(price, base), above: isBeyond(price, base, 1) }];
-        });
-    });
     const settledFrom = plan.open + 5 * MINUTE;
     const figuresOf = (own) => {
         const counted = own.filter(({ recent, halted }) => recent && !halted).sort((one, other) => one.apart - other.apart);
@@ -497,18 +520,19 @@ export function evaluate({ plan, entries, broken = 0 }) {
         const marks = LATER.includes(stock) ? own.slice(0, 1).map(({ at }) => at) : [2, 15, 30].map((after) => plan.open + after * MINUTE);
         return marks.map((mark) => {
             const pair = own.find(({ at }) => at >= mark && at < mark + 2 * MINUTE);
-            const [ours, theirs] = [pair?.finnhub.reading.open ?? null, pair && openingOf(pair.yahoo.reading, plan.day)];
-            if (ours === null || !theirs) return { stock, mark, pair, verdict: NOT_SEEN };
-            return { stock, mark, pair, finnhub: ours, yahoo: theirs, apart: percentApart(theirs, ours), verdict: isBeyond(theirs, ours, 2) ? NO : YES };
+            return { stock, mark, pair, ...(pair?.opening ?? { verdict: NOT_SEEN }) };
         });
     });
     const e = { answer: allOf(groups.map(({ verdict }) => verdict)), groups, first: groupsOf(({ at }) => at >= plan.open && at < settledFrom), others, openings: openingPairs };
 
-    const rows = [];
-    if (a.answer === YES) rows.push(1);
-    if (a.answer === NO && b.answer === YES) rows.push(2);
-    if (b.busy === NO) rows.push(3);
-    if (a.answer === NO && (b.quiet === NO || b.halted === NO)) rows.push(4);
+    const shared = a.answer !== NO ? [] : b.answer === YES ? [ROWS.moves] : b.quiet === NO || b.halted === NO ? [ROWS.neither] : [];
+    const rows = {
+        a: a.answer === YES ? [ROWS.follows] : shared,
+        b: [...shared, ...(b.busy === NO ? [ROWS.late] : [])],
+        c: worst ? [worst] : [],
+        d: openings.some(({ isApart, agreed }) => isApart && agreed) ? [ROWS.apart] : [],
+        e: groups.filter(({ count }) => count).map(({ name, verdict }) => `${name}: ${verdict === YES ? ROWS.within : ROWS.fewer}`),
+    };
     return { plan, broken, coverage, missedRounds, gaps, holders, haltLists: readHaltLists.length, clock: atRank(clock, 500), haltsAsked, a, b, c, d, e, rows };
 }
 
@@ -527,9 +551,9 @@ export function evaluateClosing({ plan, entries, broken = 0 }) {
             const isFinal = ({ close }) => Boolean(final?.close) && close === final.close;
             const first = read.find(isFinal);
             const changes = first ? changesIn(read.slice(read.indexOf(first)), 'close') : [];
-            const due = read.filter(({ entry }) => entry.slot >= plan.due);
-            const isSeen = final?.close && due[0]?.entry.slot < plan.due + MINUTE;
-            return { source, asked: asked.length, read, final, first, changes, settled: read[read.findLastIndex((one) => !isFinal(one)) + 1], due: due[0], verdict: !isSeen ? NOT_SEEN : due.every(isFinal) ? YES : NO };
+            const from = read.filter(({ entry }) => entry.slot >= plan.due);
+            const due = from.find(({ entry }) => entry.slot < plan.due + MINUTE);
+            return { source, asked: asked.length, read, final, first, changes, settled: read[read.findLastIndex((one) => !isFinal(one)) + 1], due, verdict: !final?.close || !due ? NOT_SEEN : from.every(isFinal) ? YES : NO };
         });
         const apart = [[finnhub.due, yahoo.due], [finnhub.final, yahoo.final]].map(([ours, theirs]) => (ours?.close && theirs?.close
             ? { apart: percentApart(theirs.close, ours.close), entries: [ours.entry, theirs.entry], verdict: isBeyond(theirs.close, ours.close, 2) ? NO : YES } : { verdict: NOT_SEEN }));
@@ -558,20 +582,20 @@ const few = (list, write) => (list.length ? list.slice(0, 5).map(write).join(', 
 export function report(result) {
     const { plan, coverage, missedRounds, gaps, haltsAsked, a, b, c, d, e } = result;
     const { cite, sorted } = citations();
-    const rowOf = (numbers) => (numbers.length ? numbers.map((number) => `${number}: ${ROWS[number]}`).join('; ') : '–');
+    const rowOf = (texts) => texts.join('; ') || '–';
+    const without = (times) => (times.without === times.answer ? '' : `, only because of times whose 1-minute bar shows no volume; without them **${times.without}**`);
     const notStill = haltsAsked.filter(({ haltedAt }) => haltedAt >= plan.start).length;
 
     const out = [
         `# Price probe of ${plan.day}, ${clockTime(plan.start)} to ${clockTime(plan.end)} UTC`, '',
-        a.answer === NO && b.answer === NO ? '**Neither trade time can be trusted.**'
-            : `**Trade times that can be trusted: Finnhub’s \`t\` ${a.answer}, Yahoo’s \`regularMarketTime\` ${b.answer}.**`, '',
-        'Times are UTC. Numbers in brackets are lines of the raw file. The rows are those of the table in section 5.6, counted from the top.', '',
+        `**${a.answer === NO && b.answer === NO ? 'Neither trade time can be trusted.' : 'Trade times that can be trusted:'}** Finnhub’s \`t\` **${a.answer}**${without(a)}. Yahoo’s \`regularMarketTime\` **${b.answer}**${without(b)}.`, '',
+        'Times are UTC. Numbers in brackets are lines of the raw file. The rows are those of the table in section 5.6 of the technical design.', '',
         ...table(['Question', 'Answer', 'Answers behind it', 'Row of 5.6'], [
-            ['(a) Finnhub’s `t` follows trades and stands still in a halt', `**${a.answer}** (busy ${a.busy}, quiet ${a.quiet}, halted ${a.halted})`, a.count, rowOf(result.rows.filter((row) => row !== 3))],
-            ['(b) Yahoo’s `regularMarketTime` does', `**${b.answer}** (busy ${b.busy}, quiet ${b.quiet}, halted ${b.halted})`, b.count, rowOf(result.rows.filter((row) => row !== 1))],
-            ['(c) `pc` is adjusted for a split by the opening', `**${c.answer}**`, c.count, rowOf(c.row ? [c.row] : [])],
-            ['(d) Reading the opening from 9:32 New York time holds', `**${d.answer}**`, d.count, 'no row'],
-            ['(e) Live prices at most 1% apart, in each group by itself', `**${e.answer}** (${e.groups.map(({ name, verdict }) => `${name}: ${verdict}`).join('; ')})`, `${e.groups.map(({ count }) => count).join(' and ')} pairs`, 'no row'],
+            ['(a) Finnhub’s `t` follows trades and stands still in a halt', `**${a.answer}** (busy ${a.busy}, quiet ${a.quiet}, halted ${a.halted})${without(a)}`, a.count, rowOf(result.rows.a)],
+            ['(b) Yahoo’s `regularMarketTime` does', `**${b.answer}** (busy ${b.busy}, quiet ${b.quiet}, halted ${b.halted})${without(b)}`, b.count, rowOf(result.rows.b)],
+            ['(c) `pc` is adjusted for a split by the opening', `**${c.answer}**`, c.count, rowOf(result.rows.c)],
+            ['(d) Reading the opening from 9:32 New York time holds', `**${d.answer}**`, d.count, rowOf(result.rows.d)],
+            ['(e) Live prices at most 1% apart, in each group by itself', `**${e.answer}** (${e.groups.map(({ name, verdict }) => `${name}: ${verdict}`).join('; ')})`, `${e.groups.map(({ count }) => count).join(' and ')} pairs`, rowOf(result.rows.e)],
         ]),
 
         '## What was asked', '',
@@ -587,7 +611,7 @@ export function report(result) {
         out.push(`## (${name}) ${title}`, '', ...table(
             ['Stock', 'Answers while open', 'Age, median', 'Age, 95%', 'Result', 'New times', 'Without a trade nearby', 'Answers behind a known trade'],
             times.rows.filter(({ count }) => count).map((row) => [
-                row.stock, row.count, span(row.median), span(row.late), row.fresh === undefined ? row.verdict : `${row.verdict}, ${row.fresh} within 60 s`,
+                row.stock, row.count, span(row.median), span(row.late), row.fresh === undefined ? `${row.verdict}${without({ ...row, answer: row.verdict })}` : `${row.verdict}, ${row.fresh} within 60 s`,
                 row.fresh === undefined ? row.moved.length : '–',
                 row.fresh === undefined ? few(row.unmatched, (entry) => `${clockTime(entry.reading.tradedAt)} ${cite(entry)}${entry.small ? ' (a bar without volume is there)' : ''}`) : '–', row.fresh === undefined ? row.behind : '–',
             ]),
@@ -606,20 +630,23 @@ export function report(result) {
     const shown = (one) => (one ? `${one.entry.reading.previousClose} (${one.shows}) ${cite(one.entry)}` : '–');
     const listed = (one) => (one ? `${one.listed ? `${one.listed.into}:${one.listed.from}` : 'nothing'} ${cite(one.entry)}` : '–');
     out.push('## (c) Splits', '', ...table(
-        ['Stock', 'Ratio', '`pc` last before 14:30', '`pc` first after', '`pc` adjusted from', 'Yahoo lists, last before 14:30', 'Yahoo lists, first after', 'Yahoo lists it from', 'Row'],
-        c.splits.map(({ symbol, ratio, adjusted, listed: from, pc, list, row }) => [
+        ['Stock', 'Ratio', '`pc` last before 14:30', '`pc` first after', '`pc` adjusted from', 'Yahoo lists, last before 14:30', 'Yahoo lists, first after', 'Yahoo lists it from', 'Row of 5.6'],
+        c.splits.map(({ symbol, ratio, adjusted, listed: from, pc, list, row, why }) => [
             symbol, ratio ? `${ratio.into}:${ratio.from}` : 'not known', shown(pc.before), shown(pc.after), adjusted ? `${clockTime(adjusted.entry.received)} ${cite(adjusted.entry)}` : 'never',
-            listed(list.before), listed(list.after), from ? `${clockTime(from.entry.received)} ${cite(from.entry)}` : 'never', row ?? '–',
+            listed(list.before), listed(list.after), from ? `${clockTime(from.entry.received)} ${cite(from.entry)}` : 'never', row ?? `no row: ${why}`,
         ]),
     ));
 
     const opening = ({ first }) => (first ? `${first.open} at ${clockTime(first.entry.received)} ${cite(first.entry)}` : 'never');
-    const changes = (side) => few(side.changes, ({ entry, open, was }) => `${was} → ${open} at ${clockTime(entry.received)} ${cite(entry)}`);
+    const changes = (side) => few(side.changes, ({ entry, open, was }) => `${was} → ${open} (${percent(percentApart(open, was))}) at ${clockTime(entry.received)} ${cite(entry)}`);
     out.push('## (d) Opening prices', '', ...table(
-        ['Stock', 'Yahoo’s opening with volume', 'Changes', 'Finnhub’s `o` left the value of before', 'Changes', 'Yahoo from 14:32', 'Final from then on'],
-        d.openings.filter(({ yahoo, finnhub }) => yahoo.read.length || finnhub.read.length).map(({ stock, yahoo, finnhub, settled, verdict }) =>
-            [stock, opening(yahoo), changes(yahoo), opening(finnhub), changes(finnhub), settled ? `${settled.open ?? 'nothing yet'} ${cite(settled.entry)}` : 'not asked', verdict]),
+        ['Stock', 'Yahoo’s opening with volume', 'Changes', 'Finnhub’s `o` left the value of before', 'Changes', 'Yahoo from 14:32', 'Final from then on', 'Both within 2% from'],
+        d.openings.filter(({ yahoo, finnhub }) => yahoo.read.length || finnhub.read.length).map(({ stock, yahoo, finnhub, settled, verdict, compared, agreed }) =>
+            [stock, opening(yahoo), changes(yahoo), opening(finnhub), changes(finnhub), settled ? `${settled.open ?? 'nothing yet'} ${cite(settled.entry)}` : 'not asked', verdict,
+                agreed ? `${clockTime(agreed.at)} ${cite(agreed.finnhub, agreed.yahoo)}` : compared ? 'never' : 'not seen']),
     ));
+    const differed = d.openings.filter(({ isApart }) => isApart);
+    out.push(`Openings more than 2% apart at 14:32: ${differed.length ? differed.map(({ stock, agreed }) => `${stock} (${agreed ? `within 2% from ${clockTime(agreed.at)}` : 'never within 2% for good'})`).join(', ') : 'none seen'}.`, '');
 
     const both = (pair) => (pair ? `Yahoo ${pair.yahoo.reading.price}, Finnhub ${pair.finnhub.reading.price} ${cite(pair.finnhub, pair.yahoo)}` : '–');
     const figures = ({ count, old, above, largest, cents, limit }) =>

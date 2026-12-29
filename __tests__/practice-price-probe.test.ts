@@ -295,6 +295,9 @@ describe('AC-1 evaluation', () => {
         expect(text).toContain('None of the other stocks qualifies.');
     });
 
+    const pair = (stock: string, time: string | number, ours: number, theirs: number, t = (typeof time === 'number' ? time : at(time)) - 10 * SECOND) =>
+        [line('finnhub', stock, time, quote(ours, { t })), line('yahoo', stock, time, chart(theirs, t, [{ at: at('14:30:00'), open: theirs }]))];
+
     describe('previous close on a split day', () => {
         const quotes = (...closes: Array<[string, number]>) => judge(closes.map(([time, pc]) => line('finnhub', 'BOXL', time, quote(3.1, { pc })))).c;
 
@@ -305,25 +308,29 @@ describe('AC-1 evaluation', () => {
             expect(closeShown('BOXL', 3.104 * 1.021, ratio)).toBe('other');
         });
 
+        const [byOpening, inTheMorning, never] = ['`pc` is adjusted for today’s splits by the opening', '`pc` is adjusted only later in the morning', '`pc` cannot be trusted at all'];
+
         it('names the row of the table in 5.6', () => {
-            expect(quotes(['14:05:00', 0.1346], ['14:20:00', 0.1552], ['14:30:05', 3.104])).toMatchObject({ row: 5, answer: 'yes', splits: [{ pc: { before: { shows: 'last' }, after: { shows: 'adjusted' } } }] });
-            expect(quotes(['14:20:00', 0.1552], ['14:30:05', 0.1552], ['14:50:00', 3.104])).toMatchObject({ row: 6, answer: 'no' });
-            expect(quotes(['14:20:00', 0.1346], ['14:30:05', 0.1552], ['15:50:00', 0.1552])).toMatchObject({ row: 7, answer: 'no' });
-            expect(quotes(['14:30:05', 3.104], ['14:31:05', 0.1552])).toMatchObject({ row: 7, answer: 'no' });
+            expect(quotes(['14:05:00', 0.1346], ['14:20:00', 0.1552], ['14:30:05', 3.104])).toMatchObject({ row: byOpening, answer: 'yes', splits: [{ pc: { before: { shows: 'last' }, after: { shows: 'adjusted' } } }] });
+            expect(quotes(['14:20:00', 0.1552], ['14:30:05', 0.1552], ['14:50:00', 3.104])).toMatchObject({ row: inTheMorning, answer: 'no' });
+            expect(quotes(['14:20:00', 0.1346], ['14:30:05', 0.1552], ['15:50:00', 0.1552])).toMatchObject({ row: never, answer: 'no' });
+            expect(quotes(['14:30:05', 3.104], ['14:31:05', 0.1552])).toMatchObject({ row: never, answer: 'no' });
             expect(quotes(['14:20:00', 3.104])).toMatchObject({ row: null, answer: 'not seen' });
         });
 
         it('gives no row for what was not seen at the opening or cannot be compared', () => {
-            expect(quotes(['14:20:00', 0.1552], ['14:32:00', 3.104])).toMatchObject({ row: null, answer: 'not seen' });
-            expect(quotes(['14:20:00', 3.104], ['14:50:00', 3.104])).toMatchObject({ row: 5 });
-            expect(quotes(['14:20:00', 3.104], ['14:30:05', 3.104], ['14:31:05', 0])).toMatchObject({ row: 5 });
+            const late = judge([line('finnhub', 'BOXL', '14:20:00', quote(3.1, { pc: 0.1552 })), line('finnhub', 'BOXL', '14:32:00', quote(3.1, { pc: 3.104 }))]);
+            expect(late.c).toMatchObject({ row: null, answer: 'not seen' });
+            expect(report(late).text).toContain('| no row: first asked again more than 2 minutes after the opening, already adjusted |');
+            expect(quotes(['14:20:00', 3.104], ['14:50:00', 3.104])).toMatchObject({ row: byOpening });
+            expect(quotes(['14:20:00', 3.104], ['14:30:05', 3.104], ['14:31:05', 0])).toMatchObject({ row: byOpening });
             const other = [line('finnhub', 'ABCD', '14:20:00', quote(5, { pc: 5 })), line('finnhub', 'ABCD', '14:30:05', quote(5, { pc: 50 }))];
             expect(judge(other, { splits: readStocks('ABCD=1:10') }).c).toMatchObject({ row: null, answer: 'not seen' });
         });
 
         it('takes the ratio from Yahoo when none was given', () => {
             const lines = [line('finnhub', 'BOXL', '14:31:00', quote(3.1, { pc: 3.104 })), line('yahoo', 'BOXL', '14:40:00', chart(3.1, at('14:39:00'), [], { into: 1, from: 20 }))];
-            expect(judge(lines, { splits: readStocks('BOXL') }).c).toMatchObject({ row: 5, splits: [{ ratio: { into: 1, from: 20 } }] });
+            expect(judge(lines, { splits: readStocks('BOXL') }).c).toMatchObject({ row: byOpening, splits: [{ ratio: { into: 1, from: 20 } }] });
             expect(judge(lines.slice(0, 1), { splits: readStocks('BOXL') }).c).toMatchObject({ row: null, answer: 'not seen' });
         });
     });
@@ -338,6 +345,19 @@ describe('AC-1 evaluation', () => {
             expect(kmar([...moving, bars({ at: at('14:31:00') }, { at: at('14:41:00') })])).toMatchObject({ verdict: 'yes', unmatched: [] });
             expect(kmar([...moving, bars({ at: at('14:31:00') }, { at: at('14:41:00'), volume: 0 })])).toMatchObject({ verdict: 'no', unmatched: [{ small: true }] });
             expect(kmar(moving).verdict).toBe('not seen');
+        });
+
+        it('gives the answer without the marked times too when a no rests only on them', () => {
+            const others = [
+                ...['AAPL', 'SPY'].map((stock) => line('finnhub', stock, '14:45:00', quote(300, { t: at('14:44:50') }))),
+                line('nasdaq', undefined, '14:41:00', feed([{ symbol: 'HALA', from: at('14:40:00') }])), line('finnhub', 'HALA', '14:45:00', quote(5, { t: at('14:40:00') })),
+            ];
+            const marked = judge([...others, ...moving, bars({ at: at('14:31:00') }, { at: at('14:41:00'), volume: 0 })]);
+            expect(marked.a).toMatchObject({ quiet: 'no', answer: 'no', without: 'yes' });
+            expect(report(marked).text).toContain('Finnhub’s `t` **no**, only because of times whose 1-minute bar shows no volume; without them **yes**.');
+            const both = judge([...others, ...moving, bars({ at: at('14:41:00'), volume: 0 })]);
+            expect(both.a).toMatchObject({ answer: 'no', without: 'no' });
+            expect(report(both).text).not.toContain('only because of');
         });
 
         it('takes a time within a minute of a minute with trades, and lets BRK.A alone decide nothing', () => {
@@ -356,14 +376,17 @@ describe('AC-1 evaluation', () => {
                 line('nasdaq', undefined, '14:41:00', feed([{ symbol: 'HALA', from: at('14:40:00') }])), ...seen('finnhub', finnhub), ...seen('yahoo', yahoo),
                 ...['KMAR', 'HALA'].map((stock) => line('minutes', stock, '16:05:30', chart(5, at('16:00:00'), [{ at: at('14:41:00') }, { at: at('14:39:00') }]))),
             ]).rows;
-            expect([rows('14:40:00', '14:40:00'), rows('14:41:30', '14:40:00'), rows('14:41:30', '14:41:30')]).toEqual([[1], [2], [4]]);
+            const [follows, moves, neither] = ['Finnhub’s `t` follows real trades and stands still during a halt', 'Finnhub’s `t` moves without trades, Yahoo’s is right', 'Neither is right'];
+            expect(rows('14:40:00', '14:40:00')).toMatchObject({ a: [follows], b: [] });
+            expect(rows('14:41:30', '14:40:00')).toMatchObject({ a: [moves], b: [moves] });
+            expect(rows('14:41:30', '14:41:30')).toMatchObject({ a: [neither], b: [neither] });
         });
 
         it('wants 95% of the answers of busy stocks to be at most 60 seconds old', () => {
             const busy = (late: number) => ['AAPL', 'SPY'].flatMap((stock) => Array.from({ length: 100 }, (_, i) =>
                 line('yahoo', stock, at('14:31:00') + i * 30 * SECOND, chart(300, at('14:31:00') + i * 30 * SECOND - (i < late ? 61 : 10) * SECOND))));
             expect(judge(busy(5)).b).toMatchObject({ busy: 'yes', answer: 'not seen' });
-            expect(judge(busy(6))).toMatchObject({ b: { busy: 'no', answer: 'no', rows: [{ stock: 'AAPL', median: 10_200, late: 61_200 }, {}, {}, {}, {}, {}, {}, {}] }, rows: [3] });
+            expect(judge(busy(6))).toMatchObject({ b: { busy: 'no', answer: 'no', rows: [{ stock: 'AAPL', median: 10_200, late: 61_200 }, {}, {}, {}, {}, {}, {}, {}] }, rows: { a: [], b: ['Yahoo’s time is late by more than 1 minute for busy stocks'] } });
         });
 
         it('wants the time of a halted stock to stand still until trading resumes', () => {
@@ -391,11 +414,28 @@ describe('AC-1 evaluation', () => {
             expect(kool(yahoo('15:32:00', 13.2)).verdict).toBe('not seen');
             expect(kool(yahoo('14:32:00', 13.2)).verdict).toBe('not seen');
         });
+
+        it('shows the size of a change', () => {
+            expect(report(judge([yahoo('14:31:30', 13.1), yahoo('14:32:00', 13.1001), yahoo('15:32:00', 13.2311)])).text)
+                .toContain('| 13.1 → 13.1001 (0.001%) at 14:32:00 [3], 13.1001 → 13.2311 (1.000%) at 15:32:00 [4] |');
+        });
+
+        it('gives the first time from which both openings are within 2% and stay so', () => {
+            const { d, rows } = judge([
+                ...pair('AAPL', '14:32:00', 100, 102), ...pair('AAPL', '14:33:00', 100, 102),
+                ...pair('TMQ', '14:32:00', 2, 2.05), ...pair('TMQ', '14:33:00', 2, 2.04), ...pair('TMQ', '14:34:00', 2, 2.05), ...pair('TMQ', '14:35:00', 2, 2), ...pair('TMQ', '14:36:00', 2, 2),
+                ...pair('GSM', '14:32:00', 2, 2, at('14:29:59')), ...pair('GSM', '14:33:00', 2, 2),
+                ...pair('KOOL', '14:32:00', 13, 13), ...pair('KOOL', '14:33:00', 13, 14),
+            ]);
+            const agreed = (stock: string) => d.openings.find((one) => one.stock === stock)!;
+            expect(['AAPL', 'TMQ', 'GSM', 'KOOL'].map((stock) => agreed(stock).agreed?.at)).toEqual(['14:32:00', '14:35:00', '14:33:00'].map(at).concat(undefined as never));
+            expect(['AAPL', 'TMQ', 'GSM', 'KOOL'].map((stock) => agreed(stock).isApart)).toEqual([false, true, false, false]);
+            expect(rows.d).toEqual(['The two openings differ by more than 2% at 9:32 but not later']);
+            expect(judge([...pair('TMQ', '14:32:00', 2, 2.05), ...pair('TMQ', '14:33:00', 2, 2.05)]).rows.d).toEqual([]);
+        });
     });
 
     describe('Finnhub and Yahoo side by side', () => {
-        const pair = (stock: string, time: string | number, ours: number, theirs: number, t = (typeof time === 'number' ? time : at(time)) - 10 * SECOND) =>
-            [line('finnhub', stock, time, quote(ours, { t })), line('yahoo', stock, time, chart(theirs, t, [{ at: at('14:30:00'), open: theirs }]))];
         const pairs = (stock: string, count: number, above: number, [ours, theirs]: [number, number]) =>
             Array.from({ length: count }, (_, i) => pair(stock, at('14:35:00') + i * 15 * SECOND, ours, i < above ? theirs : ours)).flat();
 
@@ -414,10 +454,24 @@ describe('AC-1 evaluation', () => {
             expect([verdicts('AAPL'), verdicts('TMQ'), verdicts('KO')]).toEqual([['yes', 'no', 'not seen'], ['no', 'not seen', 'not seen'], ['yes']]);
         });
 
+        it('never compares an opening Finnhub still shows from the day before', () => {
+            const { openings } = judge([...pair('TMQ', '14:32:00', 1.3, 1.31, at('21:00:00') - 24 * 60 * MINUTE), ...pair('TMQ', '14:45:00', 1.3, 1.31, at('14:29:59')), ...pair('TMQ', '15:00:00', 1.3, 1.31, at('14:30:00'))]).e;
+            expect(openings.filter(({ stock }) => stock === 'TMQ').map(({ verdict }) => verdict)).toEqual(['not seen', 'not seen', 'yes']);
+        });
+
+        it('pairs only answers asked within a second of each other, also when a restart gave two moments the same slot', () => {
+            const slot = `${DAY}T14:40:00.000Z`;
+            const [first, second] = [['14:40:00', 100], ['14:40:20', 105]].map(([time, price]) => pair('AAPL', time, Number(price), Number(price)).map((one) => ({ ...one, slot })));
+            expect(judge([...first, ...second]).e.groups[0]).toMatchObject({ count: 2, above: 0 });
+            const apart = (ms: number) => judge([first[0], line('yahoo', 'AAPL', at('14:40:00') + ms, chart(100, at('14:39:50')))]).e.groups[0].count;
+            expect([1000, 1001].map(apart)).toEqual([1, 0]);
+        });
+
         it('lets a cheap group fail while the often traded group passes', () => {
             const often = pairs('AAPL', 360, 1, [343.76, 350]);
             const cheap = (above: number) => pairs('TMQ', 360, above, [1.5, 1.52]);
             const failed = judge([...often, ...cheap(2)]);
+            expect(failed.rows.e).toEqual(['Often traded: At least 99.5% of the readings of healthy stocks are within 1%', 'Cheap, $1 to $5: Fewer are']);
             expect(failed.e).toMatchObject({ answer: 'no', groups: [{ count: 360, above: 1, verdict: 'yes' }, { count: 360, above: 2, cents: 2, verdict: 'no', within3: true }] });
             expect(judge([...often, ...cheap(1)]).e.answer).toBe('yes');
             expect(judge(often).e.answer).toBe('not seen');
@@ -503,5 +557,11 @@ describe('AC-1 closing prices', () => {
     it('says not seen without an answer at 23:00 or at 21:20', () => {
         expect(judge({ '21:20': 102, '21:45': 102 })).toMatchObject({ answer: 'not seen', from: null });
         expect(judge({ '21:25': 102, '23:00': 102 }).answer).toBe('not seen');
+    });
+
+    it('never shows a later answer as the price at 21:20', () => {
+        const result = judge({ '21:20': 100, '23:00': 100 }, { '21:45': 104.05, '23:00': 100 });
+        expect(result.rows[0]).toMatchObject({ sides: [{ due: { close: 100 } }, { due: undefined, verdict: 'not seen' }], apart: [{ verdict: 'not seen' }, { verdict: 'yes' }] });
+        expect(reportClosing(result).text).toContain('| AAPL | – | not seen | 0.000%');
     });
 });

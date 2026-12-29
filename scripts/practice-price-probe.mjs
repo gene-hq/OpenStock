@@ -39,7 +39,7 @@ function isRunning(pid) {
 /** Two starts at once would ask twice as often as the sources allow. */
 function holdAlone(file) {
     const other = existsSync(file) ? Number(readFileSync(file, 'utf8')) : 0;
-    if (other && isRunning(other)) throw new Error(`Process ${other} still writes this run. Stop it first`);
+    if (other && isRunning(other)) throw new Error(`Process ${other} still asks. Stop it first, or remove ${file} if that process is another program`);
     writeFileSync(file, String(process.pid));
 }
 
@@ -69,7 +69,7 @@ async function main() {
     }
     const key = process.env.FINNHUB_API_KEY;
     if (!key) throw new Error('Set FINNHUB_API_KEY');
-    holdAlone(`${FOLDER}${name}.pid`);
+    holdAlone(`${FOLDER}asking.pid`);
     const now = Date.now();
     const planned = closing ? planOfClosing(minutes ? newYorkDay(now) : DAY) : planOfDay(DAY, given);
     // Only what is new is written, so a run that goes on keeps its times and can still be given a ratio
