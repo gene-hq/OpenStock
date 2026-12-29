@@ -454,9 +454,39 @@ describe('AC-1 evaluation', () => {
             expect([verdicts('AAPL'), verdicts('TMQ'), verdicts('KO')]).toEqual([['yes', 'no', 'not seen'], ['no', 'not seen', 'not seen'], ['yes']]);
         });
 
-        it('never compares an opening Finnhub still shows from the day before', () => {
-            const { openings } = judge([...pair('TMQ', '14:32:00', 1.3, 1.31, at('21:00:00') - 24 * 60 * MINUTE), ...pair('TMQ', '14:45:00', 1.3, 1.31, at('14:29:59')), ...pair('TMQ', '15:00:00', 1.3, 1.31, at('14:30:00'))]).e;
-            expect(openings.filter(({ stock }) => stock === 'TMQ').map(({ verdict }) => verdict)).toEqual(['not seen', 'not seen', 'yes']);
+        describe('takes Finnhub’s `o` for the opening of the day only when it is', () => {
+            const both = (time: string, open: number, theirs: number, t = at(time) - 10 * SECOND) =>
+                [line('finnhub', 'TMQ', time, quote(1.35, { o: open, t })), line('yahoo', 'TMQ', time, chart(1.35, t, [{ at: at('14:30:00'), open: theirs }]))];
+            const yesterday = line('finnhub', 'TMQ', '14:25:00', quote(1.31, { o: 1.3, t: at('21:00:00') - 24 * 60 * MINUTE }));
+            const tmq = (...lines: Line[]) => {
+                const result = judge([yesterday, ...lines]);
+                const { finnhub, agreed, isApart } = result.d.openings.find(({ stock }) => stock === 'TMQ')!;
+                return {
+                    seen: finnhub.first && clock(finnhub.first.entry.asked), agreed: agreed && clock(agreed.at), isApart,
+                    verdicts: result.e.openings.filter(({ stock }) => stock === 'TMQ').map(({ verdict }) => verdict), text: report(result).text,
+                };
+            };
+
+            it('not while it is still the one of the day before, although the trade time is new', () => {
+                expect(tmq(...both('14:32:00', 1.3, 1.36), ...both('14:45:00', 1.36, 1.36), ...both('15:00:00', 1.36, 1.36)))
+                    .toMatchObject({ seen: '14:45:00', agreed: '14:45:00', isApart: false, verdicts: ['not seen', 'yes', 'yes'] });
+            });
+            it('also when the stock opens exactly as the day before and Yahoo says so', () => {
+                const same = tmq(...both('14:32:00', 1.3, 1.3), ...both('14:45:00', 1.3, 1.3));
+                expect(same).toMatchObject({ seen: '14:32:00', agreed: '14:32:00', verdicts: ['yes', 'yes', 'not seen'] });
+                expect(same.text).toContain('| 1.3 at 14:32:00 [3] (same as the day before) |');
+                expect(same.text).toContain('| TMQ | 14:32:00 | 1.3 | 1.3 (same as the day before) | 0.000%');
+                expect(same.text).not.toContain('kept the value of before');
+            });
+            it('never when it keeps the value of before while Yahoo shows another one, which is said with both prices', () => {
+                const kept = tmq(...both('14:32:00', 1.3, 1.31), ...both('14:45:00', 1.3, 1.31), ...both('15:00:00', 1.3, 1.31));
+                expect(kept).toMatchObject({ seen: undefined, agreed: undefined, verdicts: ['not seen', 'not seen', 'not seen'] });
+                expect(kept.text).toContain('TMQ: Finnhub’s `o` kept the value of before the opening for the whole run, 1.3, while Yahoo’s opening is 1.31 [7] [8].');
+            });
+            it('never with a trade time from before the opening', () => {
+                expect(tmq(...both('14:32:00', 1.36, 1.36, at('14:29:59')), ...both('14:45:00', 1.36, 1.36, at('14:30:00'))))
+                    .toMatchObject({ seen: '14:45:00', verdicts: ['not seen', 'yes', 'not seen'] });
+            });
         });
 
         it('pairs only answers asked within a second of each other, also when a restart gave two moments the same slot', () => {
